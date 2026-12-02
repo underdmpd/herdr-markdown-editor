@@ -1,0 +1,8 @@
+{
+  "name": "file-link-opener",
+  "version": "1.0.0",
+  "place": "none",
+  "link_handlers": [
+    { "kind": "file", "pattern": "." }
+  ]
+}

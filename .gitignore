@@ -1,0 +1,8 @@
+.DS_Store
+Thumbs.db
+*.log
+*.exe
+*.png
+!preview.png
+mods/*/gpui-kit.d.ts
+mods/*/jsconfig.json

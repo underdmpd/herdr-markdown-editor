@@ -1,0 +1,14 @@
+{
+  "name": "editor",
+  "version": "1.0.0",
+  "title": "Editor",
+  "place": "none",
+  "focusable": true,
+  "palette": [
+    { "title": "Editor: Toggle Markdown preview", "command": "editor.preview", "words": "markdown render preview code" },
+    { "title": "Editor: Toggle word wrap", "command": "editor.wrap", "words": "wrap lines" },
+    { "title": "Editor: Go to line", "command": "editor.goto", "words": "line jump" },
+    { "title": "Editor: Open current file in new tab", "command": "editor.detach", "words": "tab independent standalone" },
+    { "title": "Editor: Maximize / restore split", "command": "editor.zoom", "words": "zoom fullscreen split" }
+  ]
+}
