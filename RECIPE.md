@@ -1,11 +1,11 @@
 # Recipe: Herdr Markdown Editor & File Link Opener
 
-Machine- and human-readable specification for installing `herdr-markdown-editor` into Herdr Desktop (`0.1.18+`).
+Machine- and human-readable specification for installing `herdr-markdown-editor` into Herdr Desktop (`0.1.20+`).
 
 ## Compatibility
 
-- Tested on Herdr Desktop `0.1.18` (Windows 11 + remote Linux SSH spaces; pure JS mods compatible with macOS & Linux too).
-- Uses only official Herdr mod APIs (`gpui-kit`, `gpui-base`, `herdr`, `link_handlers`). Zero `setTimeout` / `setInterval`.
+- Tested on Herdr Desktop `0.1.20` Sheet UI (Windows 11 + WSL + remote Linux SSH spaces; pure JS mods compatible with macOS & Linux too).
+- Uses only official Herdr mod APIs (`gpui-kit`, `gpui-base`, `herdr`, `watchFolder`, `link_handlers`). Zero `setTimeout` / `setInterval`.
 
 ## Installation Steps
 
@@ -34,4 +34,5 @@ Machine- and human-readable specification for installing `herdr-markdown-editor`
 
 ## Notes
 
+- `mods/editor/` supports text editing, Markdown preview, and native local/SSH image preview (cached under `<appHome>/data/editor/img-cache/`, automatically pruned and cleaned up on tab close).
 - Herdr's built-in terminal link detector tokenizes paths containing a slash (`/` or `\`, e.g. `./README.md`, `src/app.ts`, `/etc/hosts`, `~/notes.md`). Bare filenames without a slash are not tokenized as links by Herdr core.

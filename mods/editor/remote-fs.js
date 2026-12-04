@@ -49,6 +49,34 @@ function chunkString(str, size = 32000) {
   return out;
 }
 
+function encodeUtf16LeBase64(str) {
+  const bytes = new Uint8Array(str.length * 2);
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    bytes[i * 2] = code & 0xff;
+    bytes[i * 2 + 1] = (code >> 8) & 0xff;
+  }
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    const n = (b0 << 16) | (b1 << 8) | b2;
+    out += chars[(n >> 18) & 63];
+    out += chars[(n >> 12) & 63];
+    out += has1 ? chars[(n >> 6) & 63] : "=";
+    out += has2 ? chars[n & 63] : "=";
+  }
+  return out;
+}
+
+function psSingleQuote(s) {
+  return `'${String(s).replace(/'/g, "''")}'`;
+}
+
 export async function fileByteSize(path, on) {
   const parse = (raw) => {
     const n = Number(String(raw ?? "").trim().split(/\s+/)[0]);
@@ -56,11 +84,11 @@ export async function fileByteSize(path, on) {
   };
 
   const runPs = async () => {
-    const r = await exec(
-      "powershell",
-      ["-NoProfile", "-Command", "(Get-Item -LiteralPath $args[0] -ErrorAction Stop).Length", path],
-      { on: on ?? undefined, timeout: 10000 }
-    ).catch(() => null);
+    const ps = `(Get-Item -LiteralPath ${psSingleQuote(path)} -ErrorAction Stop).Length`;
+    const r = await exec("powershell", ["-NoProfile", "-EncodedCommand", encodeUtf16LeBase64(ps)], {
+      on: on ?? undefined,
+      timeout: 10000,
+    }).catch(() => null);
     return r && r.code === 0 ? parse(r.stdout) : null;
   };
 
@@ -99,11 +127,10 @@ export async function saveFileSafely(path, text, expected, on) {
 
 export async function openExternally(path) {
   if (window()?.platform === "windows") {
-    return exec(
-      "powershell",
-      ["-NoProfile", "-Command", "Start-Process -FilePath $args[0]", path],
-      { timeout: 10000 }
-    ).catch((e) => ({ code: 1, stderr: String(e) }));
+    const ps = `Start-Process -FilePath ${psSingleQuote(path)}`;
+    return exec("powershell", ["-NoProfile", "-EncodedCommand", encodeUtf16LeBase64(ps)], {
+      timeout: 10000,
+    }).catch((e) => ({ code: 1, stderr: String(e) }));
   }
   const opener = window()?.platform === "macos" ? "open" : "xdg-open";
   return exec(opener, [path], { timeout: 10000 }).catch((e) => ({ code: 1, stderr: String(e) }));

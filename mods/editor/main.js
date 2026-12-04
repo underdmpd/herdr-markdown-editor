@@ -2,21 +2,24 @@
 // Based on ReidenXerx/herdr-editor architecture, enhanced with:
 //   - Windows + SSH remote Linux compatibility (no Unix-only commands on Windows)
 //   - GitHub-style Markdown rendered preview (default ON for .md files) with one-click Preview <-> Code toggle
+//   - Native Image preview (PNG/JPEG/WebP/GIF/BMP/ICO/AVIF/TIFF/SVG) for local & SSH remote files with Fit / 100% / Zoom
 //   - Safe saving for both local and SSH remote files (conflict detection against concurrent Agent edits)
 //   - One-click "New Tab" (detach current doc to standalone top-level tab) and "Zoom / Unzoom" (maximize/restore split)
 //   - Line & column jumping from Ctrl+click terminal links (`props.line` / `req.line`)
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, ScrollHandle } from "gpui-base";
 import {
   props,
   theme,
   settings,
   readTextFile,
+  watchFolder,
   home,
   notify,
   shared,
   setShared,
+  spaces,
   panes,
   focused,
   run,
@@ -28,15 +31,30 @@ import { language } from "./lang.js";
 import { OPEN_KEY, openInEditor, baseName } from "./open.js";
 import { parseMarkdownBlocks, renderMarkdownDocument } from "./markdown.js";
 import { fileByteSize, saveFileSafely, openExternally } from "./remote-fs.js";
+import { isImageFile, formatBytes, statImageFile, loadImageAsset, removeCachedImage } from "./image.js";
 
 const MAX_BYTES = 1024 * 1024;
 const SESSION_KEY = "editor.session.v2";
 const PREFS_KEY = "editor.prefs";
-const TICK_MS = 2500;
-const REMOTE_EVERY = 3;
+const REMOTE_POLL_MS = 7500; // Remote SSH files only (watchFolder handles local files reactively)
 
 const isMarkdown = (p) => /\.(md|mdx|markdown)$/i.test(p ?? "");
 const prefs = () => shared(PREFS_KEY) ?? {};
+
+function parentDirOf(file) {
+  const norm = String(file ?? "").replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  if (idx < 0) return "";
+  if (idx === 0) return "/";
+  const dir = norm.slice(0, idx);
+  return /^[A-Za-z]:$/.test(dir) ? `${dir}/` : dir;
+}
+
+function sameLocalPath(a, b) {
+  const na = String(a ?? "").replace(/\\/g, "/");
+  const nb = String(b ?? "").replace(/\\/g, "/");
+  return window()?.platform === "windows" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
 
 function normalizeDisplayPath(file, root) {
   if (!file) return "";
@@ -58,9 +76,13 @@ export default class EditorPane extends View {
     this.active = -1;
     this.confirm = null;
     this.goto = null;
-    this.ticks = 0;
+    this.remoteTimer = null;
+    this.localWatch = null;
+    this.localWatchDir = null;
+    this.localWatchToken = 0;
     this.handle = cx.focus_handle();
     this.mdScroll = ScrollHandle.new();
+    this.imgViewport = { width: 0, height: 0 };
     this.seen = shared(OPEN_KEY)?.nonce ?? null;
     if (checking()) return;
 
@@ -84,10 +106,7 @@ export default class EditorPane extends View {
       );
     }
 
-    cx.timer.every(TICK_MS, (cx) => {
-      if (window()?.visible === false) return;
-      this.follow(cx);
-    });
+    this.syncFollowMode(cx);
 
     cx.spawn(async (cx) => {
       for (;;) {
@@ -143,6 +162,16 @@ export default class EditorPane extends View {
   persist() {
     if (this.standalone || !this.tab) return;
     const all = { ...(shared(SESSION_KEY) ?? {}) };
+    // Prune stale sessions belonging to tabs that no longer exist in any loaded space
+    const liveTabs = new Set();
+    for (const s of spaces() ?? []) {
+      for (const tb of s.tabs ?? []) liveTabs.add(tb.id);
+    }
+    if (liveTabs.size > 0) {
+      for (const tabId of Object.keys(all)) {
+        if (tabId !== this.tab && !liveTabs.has(tabId)) delete all[tabId];
+      }
+    }
     if (this.docs.length) {
       all[this.tab] = {
         files: this.docs.map(({ file, root, machine }) => ({ file, root, machine })),
@@ -160,15 +189,20 @@ export default class EditorPane extends View {
     const hasCoords = Number.isInteger(spec.line) && spec.line > 0;
     if (i < 0) {
       const md = isMarkdown(spec.file);
+      const isImg = isImageFile(spec.file);
       const doc = {
         file: spec.file,
         root: spec.root ?? null,
         machine,
+        kind: isImg ? "image" : "text",
         state: null,
+        image: null,
+        imageZoom: "fit", // "fit" | numeric scale (e.g. 1, 1.5, 2)
+        imageBg: "dark", // "dark" | "light"
         wrap: Boolean(prefs().wrap ?? true),
         original: null,
         dirty: false,
-        readonly: false,
+        readonly: isImg,
         note: null,
         error: null,
         conflict: false,
@@ -281,14 +315,35 @@ export default class EditorPane extends View {
     return doc.mdBlocks;
   }
 
-  load(doc, cx) {
+  load(doc, cx, { forceReload = false, stat = undefined } = {}) {
     cx.spawn(async (cx) => {
       const on = doc.machine ?? undefined;
+
+      if (doc.kind === "image") {
+        try {
+          const asset = await loadImageAsset(doc.file, doc.machine, null, { forceReload, stat });
+          if (asset.missing) {
+            doc.error = "This image file doesn't exist.";
+          } else {
+            doc.image = asset;
+            doc.gone = false;
+            doc.readonly = true;
+            doc.note = doc.machine ? `SSH · ${doc.machine}` : null;
+          }
+        } catch (e) {
+          doc.error = `Can't load image: ${e?.message ?? e}`;
+        }
+        doc.loading = false;
+        cx.notify();
+        return;
+      }
+
       let size = null;
-      let text = null;
       try {
         size = await fileByteSize(doc.file, on);
       } catch {}
+
+      let text = null;
       try {
         text = await readTextFile(doc.file, { on });
       } catch (e) {
@@ -325,10 +380,139 @@ export default class EditorPane extends View {
     });
   }
 
+  stopLocalWatch() {
+    this.localWatchToken++;
+    this.localWatchDir = null;
+    if (this.localWatch) {
+      try {
+        this.localWatch.cancel?.();
+      } catch {}
+      this.localWatch = null;
+    }
+  }
+
+  stopRemoteTimer() {
+    if (this.remoteTimer) {
+      try {
+        this.remoteTimer.cancel();
+      } catch {}
+      this.remoteTimer = null;
+    }
+  }
+
+  // Event-driven for local files (watchFolder, 0 polling); remote SSH files only run a slow
+  // on-demand timer while the window is active & visible, cancelling immediately when blurred/hidden.
+  syncFollowMode(cx) {
+    if (checking()) return;
+    const doc = this.doc();
+    const w = window();
+    const visible = w?.visible !== false;
+    const active = w?.active !== false;
+
+    if (!doc || !visible) {
+      this.stopLocalWatch();
+      this.stopRemoteTimer();
+      return;
+    }
+
+    if (!doc.machine) {
+      this.stopRemoteTimer();
+      const dir = parentDirOf(doc.file);
+      if (!dir) {
+        this.stopLocalWatch();
+        return;
+      }
+      if (this.localWatchDir !== dir) {
+        this.stopLocalWatch();
+        this.localWatchDir = dir;
+        const token = this.localWatchToken;
+        cx.spawn(async (acx) => {
+          for (;;) {
+            if (token !== this.localWatchToken) return;
+            let watch;
+            try {
+              watch = watchFolder(dir);
+            } catch {
+              return;
+            }
+            this.localWatch = watch;
+            let changed;
+            try {
+              changed = await watch;
+            } catch {
+              return;
+            }
+            if (this.localWatch === watch) this.localWatch = null;
+            if (token !== this.localWatchToken) return;
+            const cur = this.doc();
+            if (!cur || cur.machine) return;
+            const hit =
+              !Array.isArray(changed) ||
+              changed.length === 0 ||
+              changed.some((p) => sameLocalPath(p, cur.file) || sameLocalPath(p, dir));
+            if (hit) this.follow(acx);
+          }
+        });
+      }
+      return;
+    }
+
+    // Remote SSH doc: poll only while window is active & visible (0 polling when blurred/minimized)
+    this.stopLocalWatch();
+    if (!active) {
+      this.stopRemoteTimer();
+      return;
+    }
+    if (!this.remoteTimer) {
+      this.remoteTimer = cx.timer.every(REMOTE_POLL_MS, (tcx) => {
+        const curW = window();
+        const curDoc = this.doc();
+        if (curW?.visible === false || curW?.active === false || !curDoc?.machine) {
+          this.stopRemoteTimer();
+          return;
+        }
+        this.follow(tcx);
+      });
+    }
+  }
+
   follow(cx) {
     const doc = this.doc();
-    if (!doc || doc.loading || doc.error || !doc.state) return;
-    if (doc.machine && ++this.ticks % REMOTE_EVERY) return;
+    if (!doc || doc.loading || doc.error) return;
+
+    if (doc.kind === "image") {
+      if (!doc.image || doc.checkingImage) return;
+      doc.checkingImage = true;
+      cx.spawn(async (cx) => {
+        try {
+          const stat = await statImageFile(doc.file, doc.machine);
+          if (this.doc() !== doc || stat === undefined) return;
+          const gone = stat === null;
+          if (gone !== doc.gone) {
+            doc.gone = gone;
+            cx.notify();
+          }
+          if (gone) return;
+          if (stat.size !== doc.image.bytes || (stat.mtime && stat.mtime !== doc.image.mtime)) {
+            const oldAbs = doc.image.absPath;
+            const asset = await loadImageAsset(doc.file, doc.machine, stat.size, { forceReload: true, stat });
+            if (this.doc() !== doc) return;
+            if (!asset.missing) {
+              doc.image = asset;
+              doc.gone = false;
+              if (oldAbs && oldAbs !== asset.absPath) removeCachedImage(oldAbs);
+              cx.notify();
+            }
+          }
+        } catch {}
+        finally {
+          doc.checkingImage = false;
+        }
+      });
+      return;
+    }
+
+    if (!doc.state) return;
     cx.spawn(async (cx) => {
       let text;
       try {
@@ -409,8 +593,10 @@ export default class EditorPane extends View {
   reload(doc, cx) {
     if (!doc) return;
     doc.state?.release();
+    if (doc.image?.absPath) removeCachedImage(doc.image.absPath, doc.machine, doc.file);
     Object.assign(doc, {
       state: null,
+      image: null,
       original: null,
       dirty: false,
       note: null,
@@ -421,7 +607,7 @@ export default class EditorPane extends View {
       mdBlocks: null,
       mdSource: null,
     });
-    this.load(doc, cx);
+    this.load(doc, cx, { forceReload: true });
     cx.notify();
   }
 
@@ -456,6 +642,7 @@ export default class EditorPane extends View {
       return;
     }
     doc.state?.release();
+    if (doc.image?.absPath) removeCachedImage(doc.image.absPath, doc.machine, doc.file);
     this.docs.splice(i, 1);
     this.confirm = null;
     this.goto = null;
@@ -532,7 +719,54 @@ export default class EditorPane extends View {
   }
 
   close(_cx) {
-    for (const d of this.docs) d.state?.release();
+    this.stopLocalWatch();
+    this.stopRemoteTimer();
+    for (const d of this.docs) {
+      d.state?.release();
+      if (d.image?.absPath) removeCachedImage(d.image.absPath, d.machine, d.file);
+    }
+  }
+
+  stepImageZoom(doc, factor, cx) {
+    if (!doc || doc.kind !== "image" || !doc.image) return;
+    const base = doc.imageZoom === "fit" ? this.computeFitScale(doc) : doc.imageZoom;
+    const next = Math.max(0.1, Math.min(8, Math.round(base * factor * 100) / 100));
+    doc.imageZoom = next;
+    cx.notify();
+  }
+
+  computeFitScale(doc) {
+    const w = doc?.image?.width;
+    const h = doc?.image?.height;
+    if (!w || !h) return 1;
+    const zoom = Number(settings()?.zoom) || 1;
+    const availW = Math.max(120, (this.imgViewport.width > 0 ? this.imgViewport.width / zoom : 640) - 32);
+    const availH = Math.max(120, (this.imgViewport.height > 0 ? this.imgViewport.height / zoom : 480) - 32);
+    return Math.min(1, availW / w, availH / h);
+  }
+
+  computeImageDisplaySize(doc) {
+    const img = doc?.image;
+    const zoom = Number(settings()?.zoom) || 1;
+    const availW = Math.max(120, (this.imgViewport.width > 0 ? this.imgViewport.width / zoom : 640) - 32);
+    const availH = Math.max(120, (this.imgViewport.height > 0 ? this.imgViewport.height / zoom : 480) - 32);
+
+    if (img?.width && img?.height) {
+      const scale = doc.imageZoom === "fit" ? Math.min(1, availW / img.width, availH / img.height) : Number(doc.imageZoom) || 1;
+      return {
+        width: Math.max(16, Math.round(img.width * scale)),
+        height: Math.max(16, Math.round(img.height * scale)),
+        pct: Math.round(scale * 100),
+      };
+    }
+
+    // Fallback when image format dimensions couldn't be parsed from header
+    const mult = doc.imageZoom === "fit" ? 1 : Number(doc.imageZoom) || 1;
+    return {
+      width: Math.max(160, Math.round(availW * mult)),
+      height: Math.max(120, Math.round(availH * mult)),
+      pct: Math.round(mult * 100),
+    };
   }
 
   button(t, id, icon, label, onClick, tone, tip) {
@@ -694,9 +928,11 @@ export default class EditorPane extends View {
     }
 
     const ready = Boolean(doc.state);
-    const md = isMarkdown(doc.file);
+    const isImg = doc.kind === "image";
+    const md = !isImg && isMarkdown(doc.file);
     const zoomed = Boolean(me?.zoomed);
     const canZoom = tabPaneCount >= 2;
+    const externalPath = isImg ? doc.image?.absPath ?? (!doc.machine ? doc.file : null) : !doc.machine ? doc.file : null;
 
     return row
       .when(doc.gone, (el) => el.child(div().flex_none().text_color(t.ansi3).child("Deleted on disk")))
@@ -784,7 +1020,7 @@ export default class EditorPane extends View {
           )
         )
       )
-      .when(!doc.machine, (el) =>
+      .when(Boolean(externalPath), (el) =>
         el.child(
           this.button(
             t,
@@ -793,7 +1029,7 @@ export default class EditorPane extends View {
             "External",
             (cx) =>
               cx.spawn(async () => {
-                const r = await openExternally(doc.file);
+                const r = await openExternally(externalPath);
                 if (r?.code) {
                   notify({
                     title: "Editor",
@@ -803,14 +1039,180 @@ export default class EditorPane extends View {
                 }
               }),
             null,
-            "Open with system default app"
+            isImg && doc.machine ? "Open cached copy in Windows default image viewer" : "Open with system default app"
           )
         )
       );
   }
 
+  imageControlBar(t, doc) {
+    const img = doc.image;
+    const imgSize = this.computeImageDisplaySize(doc);
+    const meta = [];
+    if (img.format) meta.push(img.format);
+    if (img.width && img.height) meta.push(`${img.width} × ${img.height}`);
+    if (img.bytes) meta.push(formatBytes(img.bytes));
+
+    return h_flex()
+      .h(30)
+      .flex_none()
+      .px(10)
+      .gap(6)
+      .items_center()
+      .bg(t.chrome)
+      .border_b(1)
+      .border_color(t.border)
+      .text_size(11.5)
+      .child(
+        h_flex()
+          .flex_none()
+          .p(1)
+          .gap(1)
+          .rounded(6)
+          .bg(t.background)
+          .border_1()
+          .border_color(t.border)
+          .child(
+            this.toggle(
+              t,
+              "ed-img-fit",
+              "Fit",
+              doc.imageZoom === "fit",
+              (cx) => {
+                doc.imageZoom = "fit";
+                cx.notify();
+              },
+              "Fit image to pane (0)"
+            )
+          )
+          .child(
+            this.toggle(
+              t,
+              "ed-img-100",
+              "1:1",
+              doc.imageZoom === 1,
+              (cx) => {
+                doc.imageZoom = 1;
+                cx.notify();
+              },
+              "Actual pixels (1)"
+            )
+          )
+          .child(
+            this.button(
+              t,
+              "ed-img-minus",
+              null,
+              "−",
+              (cx) => this.stepImageZoom(doc, 0.8, cx),
+              null,
+              "Zoom out (-)"
+            )
+          )
+          .child(
+            div()
+              .flex_none()
+              .px(4)
+              .text_size(11)
+              .text_color(t.muted)
+              .child(`${imgSize.pct}%`)
+          )
+          .child(
+            this.button(
+              t,
+              "ed-img-plus",
+              null,
+              "+",
+              (cx) => this.stepImageZoom(doc, 1.25, cx),
+              null,
+              "Zoom in (+)"
+            )
+          )
+      )
+      .child(
+        this.toggle(
+          t,
+          "ed-img-bg",
+          doc.imageBg === "light" ? "Light BG" : "Dark BG",
+          doc.imageBg === "light",
+          (cx) => {
+            doc.imageBg = doc.imageBg === "light" ? "dark" : "light";
+            cx.notify();
+          },
+          "Toggle light/dark canvas background (useful for transparent images)"
+        )
+      )
+      .child(div().flex_1())
+      .when(meta.length > 0, (el) =>
+        el.child(div().flex_none().text_size(11).text_color(t.dim).child(meta.join(" · ")))
+      );
+  }
+
   body(t, doc) {
     if (doc.error) return div().p(16).text_color(t.dim).child(doc.error);
+    if (doc.kind === "image") {
+      if (!doc.image) return div().p(16).text_color(t.dim).child("Loading image…");
+      const { width, height } = this.computeImageDisplaySize(doc);
+      const canvasBg = doc.imageBg === "light" ? "#e5e7eb" : t.canvas ?? t.background;
+      const isFit = doc.imageZoom === "fit";
+      return v_flex()
+        .flex_1()
+        .min_h(0)
+        .w_full()
+        .child(this.imageControlBar(t, doc))
+        .child(
+          div()
+            .id(`editor-img-wrap-${this.active}`)
+            .flex_1()
+            .min_h(0)
+            .w_full()
+            .bg(canvasBg)
+            .overflow_scroll()
+            .on_size_change((sz, cx) => {
+              const w = Math.round(sz?.width ?? 0);
+              const h = Math.round(sz?.height ?? 0);
+              if (Math.abs(w - this.imgViewport.width) > 2 || Math.abs(h - this.imgViewport.height) > 2) {
+                this.imgViewport = { width: w, height: h };
+                cx.notify();
+              }
+            })
+            .on_scroll_wheel((e, cx) => {
+              if (e?.modifiers?.control || e?.modifiers?.platform) {
+                const dy = e.delta?.y ?? 0;
+                if (dy !== 0) {
+                  this.stepImageZoom(doc, dy > 0 ? 1.15 : 0.87, cx);
+                  cx.stop_propagation();
+                }
+              }
+            })
+            .child(
+              v_flex()
+                .min_w_full()
+                .min_h_full()
+                .p(16)
+                .items_center()
+                .justify_center()
+                .child(
+                  div()
+                    .flex_none()
+                    .w(width)
+                    .h(height)
+                    .rounded(4)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(doc.imageBg === "light" ? "#ffffff" : "#111318")
+                    .cursor_pointer()
+                    .tooltip(isFit ? "Click to toggle 100% actual size" : "Click to fit to pane")
+                    .on_click((_e, cx) => {
+                      doc.imageZoom = isFit ? 1 : "fit";
+                      cx.notify();
+                    })
+                    .child(image(doc.image.relPath).w(width).h(height))
+                )
+            )
+        );
+    }
     if (!doc.state) return div().p(16).text_color(t.dim).child("Loading…");
     if (doc.preview) {
       const blocks = this.ensureMarkdownParsed(doc);
@@ -853,6 +1255,8 @@ export default class EditorPane extends View {
       this.open(req, cx, true);
     }
 
+    this.syncFollowMode(cx);
+
     const t = theme();
     const doc = this.doc();
     return v_flex()
@@ -881,6 +1285,23 @@ export default class EditorPane extends View {
           this.doc()?.state?.focus();
           cx.stop_propagation();
           cx.notify();
+        } else if (this.doc()?.kind === "image" && this.doc()?.image) {
+          const cur = this.doc();
+          if (e.key === "0") {
+            cur.imageZoom = "fit";
+            cx.stop_propagation();
+            cx.notify();
+          } else if (e.key === "1") {
+            cur.imageZoom = 1;
+            cx.stop_propagation();
+            cx.notify();
+          } else if (e.key === "+" || e.key === "=") {
+            this.stepImageZoom(cur, 1.25, cx);
+            cx.stop_propagation();
+          } else if (e.key === "-") {
+            this.stepImageZoom(cur, 0.8, cx);
+            cx.stop_propagation();
+          }
         }
       })
       .when(this.docs.length > 0 && (!this.standalone || this.docs.length > 1), (el) => el.child(this.tabStrip(t)))
